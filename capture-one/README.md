@@ -3,31 +3,60 @@
 Reading and rewriting a Capture One catalog (`*.cocatalogdb`) directly.
 
 Derived by inspecting `\\TRUENAS\photos\CaptureOne\MainCaputreOneCatalog\MainCaputreOneCatalog.cocatalogdb`
-(Capture One 16.5, 90 234 images). Everything below was verified against that
-catalog and the files on disk — see "How this was verified" at the bottom.
+(Capture One 16.5.0.2494 Pro Win, 90 234 images). Everything below was verified
+against that catalog and the files on disk — see "How this was verified".
 
-## The two tools
-
-```bash
-# Export everything to CSV / JSON, with paths resolved and metadata flattened
-python3 co_export.py csv  CATALOG.cocatalogdb -o export.csv
-python3 co_export.py json CATALOG.cocatalogdb -o export.json
-
-# Write XMP sidecars for digiKam to pick up (dry run unless --apply)
-python3 co_export.py xmp CATALOG.cocatalogdb --apply
-
-# List images the catalog points at but that are no longer on disk
-python3 co_export.py missing CATALOG.cocatalogdb
-
-# Move files and keep the catalog pointing at them (dry run unless -apply)
-./comove -catalog CATALOG.cocatalogdb \
-         -from 'Originals\2022\10\9\0' \
-         -to-root '\\TRUENAS\photos' -to-path 'sorted\2022-10' \
-         -to-dir /mnt/truenas/photos/sorted/2022-10
+```
+lib/       everything that knows about the schema
+main.go    argument parsing, output, exit codes — nothing else
 ```
 
-When running against a *copy* of the database, pass `--local-catalog-dir` /
-`-catalog-dir` so relative paths still resolve to the real catalog directory.
+## Commands
+
+```bash
+go build -o capture-one .
+
+# Check the catalog still matches the schema this tool assumes. Run this first,
+# and after every Capture One upgrade.
+./capture-one validate -catalog CAT.cocatalogdb
+
+# Export every image and its metadata, paths resolved
+./capture-one export -catalog CAT.cocatalogdb -format csv  -out export.csv
+./capture-one export -catalog CAT.cocatalogdb -format json -out export.json
+
+# Regenerate XMP sidecars for digiKam (dry run unless -apply)
+./capture-one xmp -catalog CAT.cocatalogdb -apply
+
+# List images the catalog points at that are no longer on disk
+./capture-one missing -catalog CAT.cocatalogdb
+
+# Move a folder of images and repoint the catalog at them (dry run unless -apply)
+./capture-one move -catalog CAT.cocatalogdb \
+    -from 'Originals\2022\10\9\0' \
+    -to-root '\\TRUENAS\photos' -to-path 'sorted\2022-10' \
+    -to-dir /mnt/truenas/photos/sorted/2022-10
+```
+
+When working on a *copy* of the database, pass `-catalog-dir` so catalog-relative
+paths still resolve against the real catalog directory; `-win-catalog-dir` only
+affects how paths are reported back.
+
+`validate` exits non-zero if any check fails, so it drops straight into a
+pre-flight script.
+
+## Using it as a library
+
+```go
+cat, err := captureone.Open(path, captureone.Options{Dir: catalogDir, ReadOnly: true})
+defer cat.Close()
+
+records, err := cat.Records()   // images joined to variants and metadata
+moves, err := cat.PlanMove(from, dest)
+err = cat.ApplyMove(moves, dest)
+report, err := cat.Validate()
+```
+
+`Catalog.DB()` exposes the `*sql.DB` for anything this package does not cover.
 
 ---
 
@@ -50,7 +79,6 @@ ZPATHLOCATION ──< ZIMAGE ──< ZVARIANT ──< ZVARIANTLAYER ──< ZVAR
   dimensions, hashes, `ZISTRASHED`, `ZISINSIDECATALOG`.
 - **`ZVARIANT`** — one row per *editable version*. Almost always 1:1 with an
   image (in this catalog 90 209 images have one variant, 25 have 2–4).
-  `ZVARIANT.ZIMAGE` → `ZIMAGE.Z_PK`.
 - **`ZVARIANTLAYER`** — the adjustment stack, ~250 columns of sliders. Exactly
   three rows per variant, distinguished by `Z_ENT`:
 
@@ -62,7 +90,7 @@ ZPATHLOCATION ──< ZIMAGE ──< ZVARIANT ──< ZVARIANTLAYER ──< ZVAR
 
   (`Z_ENT 23`, `LocalAdjustmentsLayer`, appears for the few images with local
   adjustment masks.)
-- **`ZVARIANTMETADATA`** — rating, colour tag, keywords, IPTC. Joined via
+- **`ZVARIANTMETADATA`** — rating, colour tag, keywords, IPTC, joined via
   `ZVARIANTMETADATA.ZLAYER = ZVARIANTLAYER.Z_PK`.
 
 **To read what Capture One actually shows, always go through the combined layer:**
@@ -74,9 +102,9 @@ JOIN ZVARIANT         v ON v.ZIMAGE = i.Z_PK
 JOIN ZVARIANTMETADATA m ON m.ZLAYER = v.ZCOMBINEDSETTINGS;
 ```
 
-Joining the default or adjustment layer instead gives you a partial answer —
-in this catalog the combined layer has 16 620 keyworded rows where the
-adjustment layer has only 3 529.
+Joining the default or adjustment layer instead gives a partial answer — in this
+catalog the combined layer has 16 620 keyworded rows where the adjustment layer
+has 3 529.
 
 ### Where the files are
 
@@ -90,17 +118,18 @@ shared by every image in it (553 rows for 90 k images).
 
 `ZRELATIVEPATH` uses backslashes and never includes the filename; append
 `ZIMAGE.ZIMAGEFILENAME`. `ZWINROOT` is a Windows root as typed —
-`\\TRUENAS\photos`, `P:\`, `C:\` — so mapping it to a Linux mount point is on you.
-`ZMACROOT`, `ZVOLUME` and `ZWINATTRIBUTE` are empty throughout this catalog.
+`\\TRUENAS\photos`, `P:\`, `C:\` — so mapping it to a Linux mount point is on
+you (`captureone.DefaultRoots`, overridable via `Options.Roots`). `ZMACROOT`,
+`ZVOLUME` and `ZWINATTRIBUTE` are empty throughout this catalog.
 
 ### `ZSIDECARPATH` is not a path to the file
 
 This one matters, and it is the thing most likely to bite you.
 
 `ZIMAGE.ZSIDECARPATH` looks like a path (`2022/10/9/61/DSCF1013.JPG`, forward
-slashes) and for 89 662 of 89 724 internal images it happens to equal
-`ZRELATIVEPATH` minus the leading `Originals\`. But it is **a stable identity
-key, not a location**. It indexes the parallel trees:
+slashes) and for 89 662 of 89 724 internal images it equals `ZRELATIVEPATH` minus
+the leading `Originals\`. But it is **a stable identity key, not a location**. It
+indexes the parallel trees:
 
 ```
 Adjustments/LAM/<sidecarpath dir>/<filename>.comask   local adjustment masks
@@ -112,15 +141,15 @@ Cache/Thumbnails/<zero-padded ZVARIANT.Z_PK>.cot      thumbnails
 Proof that it is an identity and not a location: the 62 images where the two
 disagree are all files that were *moved* — `ZRELATIVEPATH` followed them to the
 new folder while `ZSIDECARPATH` stayed on the old value. Referenced images show
-it even more plainly: files sitting in `\\TRUENAS\photos\to be inported` carry
+it more plainly still: files sitting in `\\TRUENAS\photos\to be inported` carry
 `ZSIDECARPATH = 2024/3/4/506/_DSF5855.JPG`, a directory they have never been in.
 
 **So: when you move a file, update `ZIMAGELOCATION` and leave `ZSIDECARPATH`
-alone.** Rewriting it orphans that image's masks and previews. `comove` does
+alone.** Rewriting it orphans that image's masks and previews. `ApplyMove` does
 exactly this.
 
-Note that thumbnails are keyed by **variant** PK, not image PK — so they need no
-attention on a move at all.
+Thumbnails are keyed by **variant** PK, not image PK, so they need no attention
+on a move at all.
 
 ### Collections
 
@@ -132,25 +161,31 @@ attention on a move at all.
 Membership lives in two tables and you generally need both:
 
 - `ZVARIANTINCOLLECTION` (21 116 rows) — the normal case
-- `ZIMAGEINCOLLECTION` (29 960 rows) — used by the auto-generated
-  "Recent Imports" albums
+- `ZIMAGEINCOLLECTION` (29 960 rows) — the auto-generated "Recent Imports" albums
 
-Smart collections store their rules as XML in `ZSMARTCRITERIA` / `ZSEARCHCRITERIA`
-and have no membership rows — you would have to evaluate them yourself.
-
-Folder collections (`Z_ENT = 36`) have a NULL `ZNAME`; their name comes from
-`ZFOLDERLOCATION` → `ZPATHLOCATION`.
+Smart collections store their rules as XML in `ZSMARTCRITERIA` /
+`ZSEARCHCRITERIA` and have no membership rows — you would have to evaluate them
+yourself. Folder collections (`Z_ENT = 36`) have a NULL `ZNAME`; their name comes
+from `ZFOLDERLOCATION` → `ZPATHLOCATION`.
 
 ### Field encodings
 
 | Field | Encoding |
 |---|---|
 | All dates (`ZEXP_DATE`, `ZIMPORTDATE`, `ZDATECREATED`, …) | **Unix epoch seconds**, *not* the Core Data 2001 epoch |
-| `ZGPSLATITUDE` / `ZGPSLONGITUDE` | `"59,56.7543N"` = degrees, decimal minutes, hemisphere |
-| `ZCONTENT_KEYWORDS` | `"marta\|\|0,oslo\|\|1"` — comma-separated `name||order` |
+| `ZGPSLATITUDE` / `ZGPSLONGITUDE` | two shapes, see below |
+| `ZCONTENT_KEYWORDS` | `"marta\|\|0,oslo\|\|1"` — comma-separated `name\|\|order` |
 | `ZBASIC_RATING` | 0–5; NULL and 0 both mean unrated |
 | `ZEXP_SHUTTERSPEED` | seconds as a float (0.02 = 1/50) |
 | `ZCOLOR_TAG_INDEX` | see below |
+
+**GPS has two formats in the same catalog**, and it is easy to miss the second:
+
+- `59,56.7543N` — degrees, decimal minutes (18 101 values)
+- `63,25,42N` — degrees, minutes, **seconds** (16 values, from some phone imports)
+
+A parser that handles only the first silently drops the second. `ParseGPS`
+handles both.
 
 Colour tags — 1–4 and 6–7 confirmed against the XMP sidecars Capture One wrote
 itself; **5 is inferred** from Capture One's tag order, because all 20 images
@@ -170,12 +205,48 @@ photos; that is the `ZCONTENT_KEYWORDS` string on the metadata row.
 
 ---
 
+## Surviving a Capture One upgrade
+
+`validate` exists because everything above is reverse-engineered, and a Capture
+One update is free to move any of it. It checks, against a real catalog:
+
+- every table and column this package reads or writes still exists
+- the `Z_ENT` numbers hardcoded here still name the entities they used to
+- every variant still points at a `Z_ENT = 20` combined layer
+- the combined layer is still the richest source of metadata
+- collection roots still use `ZPARENT = -1` rather than NULL
+- `ZISRELATIVE` and `ZWINROOT` still agree
+- `ZSIDECARPATH` still mirrors the relative path for unmoved files
+- capture dates are still plausible as Unix epoch seconds
+- GPS values and keyword strings still parse
+- colour tags are still within 0–7, ratings within 0–5
+
+```
+$ ./capture-one validate -catalog MainCaputreOneCatalog.cocatalogdb
+catalog written by: 16.5.0.2494 Pro Win
+
+PASS  tables exist                all 9 required tables present
+PASS  Z_ENT numbering             all 8 hardcoded entity numbers still match
+PASS  combined layer              all 90266 variants point at a Z_ENT=20 combined layer
+...
+13 passed, 0 warnings, 0 failed
+```
+
+`FAIL` means this package will produce wrong results against that catalog.
+`WARN` means an assumption that is statistical rather than structural no longer
+holds — worth a look, not necessarily broken.
+
+**When you add code that leans on a new detail of the schema, add a check for it
+in `lib/validate.go`.** That is the whole point of the file.
+
+---
+
 ## Getting to digiKam
 
-The good news: Capture One already writes XMP sidecars next to the originals
-containing `xmp:Rating`, `xmp:Label`, `dc:subject` and
-`lightroom:hierarchicalSubject` — exactly what digiKam reads. Point digiKam at
-the folders, enable sidecar reading, and ratings/labels/keywords come across.
+Capture One already writes XMP sidecars next to the originals containing
+`xmp:Rating`, `xmp:Label`, `dc:subject` and `lightroom:hierarchicalSubject` —
+exactly what digiKam reads. Point digiKam at the folders, enable sidecar
+reading, and ratings/labels/keywords come across.
 
 The catch: **those sidecars go stale.** In this catalog every image tagged Blue
 has a sidecar written before the tag, with no `<xmp:Label>` at all. The database
@@ -183,20 +254,20 @@ is authoritative; the sidecars are a snapshot from whenever Capture One last
 synced. So regenerate them first:
 
 ```bash
-python3 co_export.py xmp CATALOG.cocatalogdb          # dry run: how many
-python3 co_export.py xmp CATALOG.cocatalogdb --apply  # overwrite from the DB
+./capture-one xmp -catalog CAT.cocatalogdb          # dry run: how many
+./capture-one xmp -catalog CAT.cocatalogdb -apply   # overwrite from the DB
 ```
 
-This writes rating, colour label, keywords, title and description, matching
-byte-for-byte what Capture One produces for the same image. It only writes next
-to files that exist, skips trashed images, and only for the first variant (extra
-variants have no file of their own to sit beside).
+This writes rating, colour label, keywords, title and description, matching what
+Capture One produces for the same image. It only writes next to files that
+exist, skips trashed images, and only for the first variant — further variants
+have no file of their own to sit beside.
 
-What does **not** survive the trip: albums, and adjustments. Albums are a
-catalog concept with no XMP equivalent — export them from the `collections`
-column of the CSV and rebuild them as digiKam tags or albums. Adjustments are
-Capture One's own slider values in `ZVARIANTLAYER` and mean nothing to digiKam;
-if you want the edited look you have to render out processed files.
+What does **not** survive the trip: albums, and adjustments. Albums are a catalog
+concept with no XMP equivalent — export them from the `collections` column of
+the CSV and rebuild them as digiKam tags or albums. Adjustments are Capture
+One's own slider values in `ZVARIANTLAYER` and mean nothing to digiKam; if you
+want the edited look you have to render out processed files.
 
 ---
 
@@ -204,21 +275,19 @@ if you want the edited look you have to render out processed files.
 
 1. **Capture One must be closed, and the catalog must have shut down cleanly.**
    A `*.cocatalogdb-journal` file next to the database means it did not. Writing
-   then is how you corrupt it. `comove` refuses to run with `-apply` if a
-   journal file is present.
+   then is how you corrupt it. `CheckWritable` refuses, and `ApplyMove` calls it.
 2. **Back up first.** `cp` the `.cocatalogdb`; it is self-contained.
 3. **Do all related writes in one transaction.**
-4. **Do not renumber `Z_PK`s** and do not delete `ZPATHLOCATION` rows that other
-   images still reference.
+4. **Do not renumber `Z_PK`s**, and do not delete `ZPATHLOCATION` rows that
+   other images still reference.
 5. Set `Z_ENT` correctly on any row you insert — Core Data uses it to decide
    which class to instantiate, and a wrong value confuses Capture One rather
    than erroring. `ZPATHLOCATION` rows need `Z_ENT = 38`.
 6. `PRAGMA integrity_check` afterwards, then open it in Capture One and look.
 
 A move needs exactly three things: a `ZPATHLOCATION` row for the destination
-(reuse an existing one if it matches), `ZIMAGE.ZIMAGELOCATION` repointed at it
-(plus `ZISINSIDECATALOG`, and `ZIMAGEFILENAME` if you also rename), and the file
-itself moved along with its `.xmp`.
+(reused if one matches), `ZIMAGE.ZIMAGELOCATION` repointed at it (plus
+`ZISINSIDECATALOG`), and the file moved along with its `.xmp`.
 
 ---
 
@@ -231,9 +300,17 @@ itself moved along with its `.xmp`.
 - Colour tags and ratings: read back out of Capture One's own XMP sidecars.
 - `ZSIDECARPATH` semantics: from the 62 moved-file discrepancies and the
   referenced images in `to be inported`.
-- `comove`: exercised end-to-end on a copy of the real catalog with 178 dummy
+- The export: cross-checked cell by cell against an independent implementation
+  over all 90 266 rows × 25 columns. The only disagreements were the 16
+  degrees/minutes/seconds coordinates, which this one decodes and the other
+  dropped.
+- `validate`: exercised against a deliberately damaged copy — a renamed column,
+  a renumbered entity, roots switched to NULL parents and dates shifted to the
+  Core Data epoch. All four were caught, and the run exited non-zero.
+- `move`: exercised end-to-end on a copy of the real catalog with 178 dummy
   files — dry run, then `-apply`, then confirmed the new `ZPATHLOCATION` row,
   178 repointed images, `ZSIDECARPATH` untouched, files plus sidecars moved,
-  `integrity_check` clean, and the exporter reading the new location back.
+  `integrity_check` clean, and `validate` still passing on the rewritten
+  catalog.
 - Not verified: writing to the *live* catalog and reopening it in Capture One.
   Do that once on a copy before trusting it with the real thing.

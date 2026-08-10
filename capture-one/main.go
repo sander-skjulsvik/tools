@@ -1,289 +1,312 @@
-// comove relocates images that a Capture One catalog points at, and updates the
-// catalog to match, so the photos stay linked and keep their adjustments.
+// Command capture-one reads and rewrites Capture One catalogs.
 //
-// What a move actually touches:
+// All catalog knowledge lives in the lib package; this file is only argument
+// parsing, output and exit codes.
 //
-//	ZIMAGE.ZIMAGELOCATION  -> a ZPATHLOCATION row for the destination folder
-//	ZIMAGE.ZIMAGEFILENAME  -> only when the file is also renamed
-//	the file on disk, plus its .xmp sidecar if one exists
-//
-// What it deliberately does NOT touch:
-//
-//	ZIMAGE.ZSIDECARPATH — this is not the file's location. It is the stable key
-//	into Adjustments/{ICC,LAM,LCC}/ and Cache/Previews/, and Capture One keeps it
-//	fixed when a file moves. Rewriting it orphans local adjustment masks and
-//	previews.
-//
-// Run without -apply first; that prints the plan and changes nothing.
+//	capture-one validate -catalog CAT.cocatalogdb
+//	capture-one export   -catalog CAT.cocatalogdb -format csv -out export.csv
+//	capture-one xmp      -catalog CAT.cocatalogdb -apply
+//	capture-one missing  -catalog CAT.cocatalogdb
+//	capture-one move     -catalog CAT.cocatalogdb -from 'Originals\2022\10\9\0' \
+//	                     -to-root '\\TRUENAS\photos' -to-path 'sorted\2022-10' \
+//	                     -to-dir /mnt/truenas/photos/sorted/2022-10 -apply
 package main
 
 import (
-	"database/sql"
-	"errors"
+	"bufio"
 	"flag"
 	"fmt"
-	"io"
 	"os"
-	"path/filepath"
-	"strings"
 
-	_ "modernc.org/sqlite"
+	captureone "github.com/sander-skjulsvik/tools/capture-one/lib"
 )
 
-type config struct {
-	catalog   string // path to the .cocatalogdb
-	catalogFS string // where the catalog *directory* is mounted locally
-	from      string // ZPATHLOCATION match: images currently under this folder
-	toWinRoot string // destination ZWINROOT, e.g. \\TRUENAS\photos  ("" = catalog-relative)
-	toRelPath string // destination ZRELATIVEPATH, backslash separated
-	toFS      string // where the destination folder is mounted locally
-	apply     bool
-}
+const usage = `capture-one <command> [flags]
 
-type image struct {
-	pk       int64
-	filename string
-	locPK    int64
-	inside   bool
-	winRoot  string
-	relPath  string
-	isRel    bool
-}
+commands:
+  validate  check the catalog against the schema this tool assumes
+  export    write every image and its metadata as CSV or JSON
+  xmp       regenerate XMP sidecars from the catalog, for digiKam et al
+  missing   list images the catalog points at that are not on disk
+  move      relocate a folder of images and repoint the catalog at them
+
+run "capture-one <command> -h" for a command's flags
+`
 
 func main() {
-	var c config
-	flag.StringVar(&c.catalog, "catalog", "", "path to the .cocatalogdb file (required)")
-	flag.StringVar(&c.catalogFS, "catalog-dir", "", "where the catalog directory is mounted locally (default: dir of -catalog)")
-	flag.StringVar(&c.from, "from", "", "move images whose ZPATHLOCATION.ZRELATIVEPATH equals this (required)")
-	flag.StringVar(&c.toWinRoot, "to-root", "", `destination ZWINROOT, e.g. \\TRUENAS\photos; empty means catalog-relative`)
-	flag.StringVar(&c.toRelPath, "to-path", "", `destination ZRELATIVEPATH, e.g. sorted\2023 (required)`)
-	flag.StringVar(&c.toFS, "to-dir", "", "where the destination folder is mounted locally (required)")
-	flag.BoolVar(&c.apply, "apply", false, "actually move files and write the catalog")
-	flag.Parse()
+	if len(os.Args) < 2 {
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	cmd, args := os.Args[1], os.Args[2:]
 
-	if err := run(c); err != nil {
+	var err error
+	switch cmd {
+	case "validate":
+		err = runValidate(args)
+	case "export":
+		err = runExport(args)
+	case "xmp":
+		err = runXMP(args)
+	case "missing":
+		err = runMissing(args)
+	case "move":
+		err = runMove(args)
+	case "-h", "--help", "help":
+		fmt.Print(usage)
+		return
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", cmd, usage)
+		os.Exit(2)
+	}
+
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 }
 
-func run(c config) error {
-	if c.catalog == "" || c.from == "" || c.toRelPath == "" || c.toFS == "" {
-		flag.Usage()
-		return errors.New("missing required flag")
-	}
-	if c.catalogFS == "" {
-		c.catalogFS = filepath.Dir(c.catalog)
-	}
+// catalogFlags are shared by every command.
+type catalogFlags struct {
+	path     string
+	dir      string
+	winDir   string
+	readOnly bool
+}
 
-	db, err := sql.Open("sqlite", c.catalog)
+func (f *catalogFlags) register(fs *flag.FlagSet, readOnly bool) {
+	f.readOnly = readOnly
+	fs.StringVar(&f.path, "catalog", "", "path to the .cocatalogdb file (required)")
+	fs.StringVar(&f.dir, "catalog-dir", "",
+		"where the catalog directory is mounted locally (default: the directory "+
+			"holding -catalog; set this when working on a copy of the database)")
+	fs.StringVar(&f.winDir, "win-catalog-dir", "",
+		"the catalog directory as Windows spells it, for reporting paths")
+}
+
+func (f *catalogFlags) open(fs *flag.FlagSet) (*captureone.Catalog, error) {
+	if f.path == "" {
+		fs.Usage()
+		return nil, fmt.Errorf("-catalog is required")
+	}
+	return captureone.Open(f.path, captureone.Options{
+		Dir: f.dir, WinDir: f.winDir, ReadOnly: f.readOnly,
+	})
+}
+
+func runValidate(args []string) error {
+	fs := flag.NewFlagSet("validate", flag.ExitOnError)
+	var cf catalogFlags
+	cf.register(fs, true)
+	quiet := fs.Bool("quiet", false, "only report checks that did not pass")
+	fs.Parse(args)
+
+	cat, err := cf.open(fs)
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer cat.Close()
 
-	// A catalog left open by Capture One, or closed uncleanly, has a -journal
-	// beside it. Writing then is how you corrupt it.
-	if _, err := os.Stat(c.catalog + "-journal"); err == nil && c.apply {
-		return errors.New("a -journal file exists next to the catalog: close Capture One " +
-			"(and let it finish) before writing, or work on a copy")
-	}
-
-	images, err := findImages(db, c.from)
+	rep, err := cat.Validate()
 	if err != nil {
 		return err
 	}
-	if len(images) == 0 {
-		return fmt.Errorf("no images found with ZRELATIVEPATH = %q", c.from)
+
+	if rep.CatalogVersion != "" {
+		fmt.Printf("catalog written by: %s\n\n", rep.CatalogVersion)
+	}
+	for _, c := range rep.Checks {
+		if *quiet && c.Status == captureone.Pass {
+			continue
+		}
+		fmt.Printf("%-4s  %-26s  %s\n", c.Status, c.Name, c.Detail)
 	}
 
-	// Plan every move before doing any of it, so a conflict aborts cleanly.
-	type move struct{ src, dst string }
-	moves := make([]move, 0, len(images))
-	for _, img := range images {
-		src := filepath.Join(img.localDir(c.catalogFS), img.filename)
-		dst := filepath.Join(c.toFS, img.filename)
-		if _, err := os.Stat(src); err != nil {
-			return fmt.Errorf("source missing, refusing to continue: %s", src)
-		}
-		if _, err := os.Stat(dst); err == nil {
-			return fmt.Errorf("destination already exists: %s", dst)
-		}
-		moves = append(moves, move{src, dst})
+	pass, warn, fail := rep.Counts()
+	fmt.Printf("\n%d passed, %d warnings, %d failed\n", pass, warn, fail)
+	if rep.Failed() {
+		return fmt.Errorf("the catalog no longer matches the assumed schema; " +
+			"check lib/validate.go against the README before trusting any output")
 	}
-
-	fmt.Printf("%d images: %s  ->  %s%s%s\n", len(images),
-		c.from, c.toWinRoot, sep(c.toWinRoot), c.toRelPath)
-	for i, m := range moves {
-		if i < 5 || i == len(moves)-1 {
-			fmt.Printf("  %s -> %s\n", m.src, m.dst)
-		} else if i == 5 {
-			fmt.Printf("  ... %d more\n", len(moves)-6)
-		}
-	}
-	if !c.apply {
-		fmt.Println("\ndry run — nothing changed. Re-run with -apply.")
-		return nil
-	}
-
-	// Database first, inside one transaction: if the file moves fail we can roll
-	// the catalog back, but a half-written catalog cannot be un-written.
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	locPK, err := findOrCreateLocation(tx, c.toWinRoot, c.toRelPath)
-	if err != nil {
-		return err
-	}
-	insideCatalog := c.toWinRoot == ""
-	for _, img := range images {
-		if _, err := tx.Exec(
-			`UPDATE ZIMAGE SET ZIMAGELOCATION = ?, ZISINSIDECATALOG = ? WHERE Z_PK = ?`,
-			locPK, boolToInt(insideCatalog), img.pk); err != nil {
-			return fmt.Errorf("updating image %d: %w", img.pk, err)
-		}
-	}
-
-	if err := os.MkdirAll(c.toFS, 0o755); err != nil {
-		return err
-	}
-	moved := 0
-	for _, m := range moves {
-		if err := moveFile(m.src, m.dst); err != nil {
-			return fmt.Errorf("after moving %d/%d files: %w (catalog not committed; "+
-				"already-moved files must be put back by hand)", moved, len(moves), err)
-		}
-		// The XMP sidecar rides along; it is matched by basename, not recorded in the DB.
-		srcXMP := strings.TrimSuffix(m.src, filepath.Ext(m.src)) + ".xmp"
-		if _, err := os.Stat(srcXMP); err == nil {
-			dstXMP := strings.TrimSuffix(m.dst, filepath.Ext(m.dst)) + ".xmp"
-			if err := moveFile(srcXMP, dstXMP); err != nil {
-				return fmt.Errorf("moving sidecar %s: %w", srcXMP, err)
-			}
-		}
-		moved++
-	}
-
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	fmt.Printf("moved %d files and updated the catalog\n", moved)
 	return nil
 }
 
-// localDir returns where this image's folder lives on this machine.
-func (i image) localDir(catalogFS string) string {
-	rel := strings.ReplaceAll(i.relPath, `\`, string(filepath.Separator))
-	if i.isRel {
-		return filepath.Join(catalogFS, rel)
-	}
-	// An absolute location; the caller is responsible for the root being mounted.
-	return filepath.Join(mountFor(i.winRoot), rel)
-}
+func runExport(args []string) error {
+	fs := flag.NewFlagSet("export", flag.ExitOnError)
+	var cf catalogFlags
+	cf.register(fs, true)
+	format := fs.String("format", "csv", "csv or json")
+	out := fs.String("out", "", "output file (default: stdout)")
+	fs.Parse(args)
 
-// mountFor maps the Windows roots this catalog uses onto local mount points.
-func mountFor(winRoot string) string {
-	switch winRoot {
-	case `\\TRUENAS\photos`:
-		return "/mnt/truenas/photos"
-	case `P:\`:
-		return "/mnt/p"
-	case `C:\`:
-		return "/mnt/c"
+	if *format != "csv" && *format != "json" {
+		return fmt.Errorf("-format must be csv or json, got %q", *format)
 	}
-	return winRoot
-}
-
-func findImages(db *sql.DB, from string) ([]image, error) {
-	rows, err := db.Query(`
-		SELECT i.Z_PK, i.ZIMAGEFILENAME, i.ZIMAGELOCATION, i.ZISINSIDECATALOG,
-		       COALESCE(p.ZWINROOT,''), COALESCE(p.ZRELATIVEPATH,''), COALESCE(p.ZISRELATIVE,0)
-		FROM ZIMAGE i JOIN ZPATHLOCATION p ON p.Z_PK = i.ZIMAGELOCATION
-		WHERE p.ZRELATIVEPATH = ?`, from)
+	cat, err := cf.open(fs)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer rows.Close()
+	defer cat.Close()
 
-	var out []image
-	for rows.Next() {
-		var img image
-		var inside, isRel int
-		if err := rows.Scan(&img.pk, &img.filename, &img.locPK, &inside,
-			&img.winRoot, &img.relPath, &isRel); err != nil {
-			return nil, err
+	records, err := cat.Records()
+	if err != nil {
+		return err
+	}
+
+	w, closeOut, err := output(*out)
+	if err != nil {
+		return err
+	}
+	defer closeOut()
+
+	if *format == "json" {
+		err = captureone.WriteJSON(w, records)
+	} else {
+		err = captureone.WriteCSV(w, records)
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "%d records\n", len(records))
+	return nil
+}
+
+func runXMP(args []string) error {
+	fs := flag.NewFlagSet("xmp", flag.ExitOnError)
+	var cf catalogFlags
+	cf.register(fs, true)
+	apply := fs.Bool("apply", false, "actually write the sidecars (default: dry run)")
+	fs.Parse(args)
+
+	cat, err := cf.open(fs)
+	if err != nil {
+		return err
+	}
+	defer cat.Close()
+
+	records, err := cat.Records()
+	if err != nil {
+		return err
+	}
+
+	var written, skipped int
+	for _, r := range records {
+		if !r.WantsXMP() {
+			skipped++
+			continue
 		}
-		img.inside, img.isRel = inside != 0, isRel != 0
-		out = append(out, img)
+		if *apply {
+			if err := r.WriteXMP(); err != nil {
+				return err
+			}
+		}
+		written++
 	}
-	return out, rows.Err()
+	verb := "would write"
+	if *apply {
+		verb = "wrote"
+	}
+	fmt.Printf("%s %d sidecars, skipped %d\n", verb, written, skipped)
+	return nil
 }
 
-// findOrCreateLocation returns the Z_PK of a ZPATHLOCATION row for this folder,
-// creating it if the catalog does not already describe it.
-func findOrCreateLocation(tx *sql.Tx, winRoot, relPath string) (int64, error) {
-	isRel := boolToInt(winRoot == "")
-	var pk int64
-	err := tx.QueryRow(`
-		SELECT Z_PK FROM ZPATHLOCATION
-		WHERE COALESCE(ZWINROOT,'') = ? AND COALESCE(ZRELATIVEPATH,'') = ?
-		  AND COALESCE(ZISRELATIVE,0) = ?`, winRoot, relPath, isRel).Scan(&pk)
-	if err == nil {
-		return pk, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return 0, err
-	}
-	// Z_ENT 38 is the PathLocation entity (see ZENTITIES).
-	res, err := tx.Exec(`
-		INSERT INTO ZPATHLOCATION (Z_ENT, ZWINROOT, ZMACROOT, ZRELATIVEPATH, ZISRELATIVE, ZVOLUME, ZWINATTRIBUTE)
-		VALUES (38, ?, '', ?, ?, '', '')`, winRoot, relPath, isRel)
+func runMissing(args []string) error {
+	fs := flag.NewFlagSet("missing", flag.ExitOnError)
+	var cf catalogFlags
+	cf.register(fs, true)
+	fs.Parse(args)
+
+	cat, err := cf.open(fs)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	return res.LastInsertId()
+	defer cat.Close()
+
+	records, err := cat.Records()
+	if err != nil {
+		return err
+	}
+
+	w := bufio.NewWriter(os.Stdout)
+	defer w.Flush()
+
+	var bad int
+	for _, r := range records {
+		if r.Path == "" || !exists(r.Path) {
+			bad++
+			fmt.Fprintf(w, "%d\t%s\n", r.ImagePK, r.WindowsPath)
+		}
+	}
+	w.Flush()
+	fmt.Fprintf(os.Stderr, "%d of %d unreachable\n", bad, len(records))
+	return nil
 }
 
-// moveFile renames, falling back to copy+delete across filesystems.
-func moveFile(src, dst string) error {
-	if err := os.Rename(src, dst); err == nil {
+func runMove(args []string) error {
+	fs := flag.NewFlagSet("move", flag.ExitOnError)
+	var cf catalogFlags
+	cf.register(fs, false)
+	from := fs.String("from", "",
+		`move images whose ZPATHLOCATION.ZRELATIVEPATH equals this (required)`)
+	toRoot := fs.String("to-root", "",
+		`destination ZWINROOT, e.g. \\TRUENAS\photos; empty means inside the catalog`)
+	toPath := fs.String("to-path", "", `destination ZRELATIVEPATH, e.g. sorted\2022-10 (required)`)
+	toDir := fs.String("to-dir", "", "where the destination folder is mounted locally (required)")
+	apply := fs.Bool("apply", false, "actually move files and write the catalog")
+	fs.Parse(args)
+
+	if *from == "" || *toPath == "" || *toDir == "" {
+		fs.Usage()
+		return fmt.Errorf("-from, -to-path and -to-dir are all required")
+	}
+	cat, err := cf.open(fs)
+	if err != nil {
+		return err
+	}
+	defer cat.Close()
+
+	dest := captureone.Dest{WinRoot: *toRoot, RelPath: *toPath, Dir: *toDir}
+	moves, err := cat.PlanMove(*from, dest)
+	if err != nil {
+		return err
+	}
+
+	fmt.Printf("%d images: %s  ->  %s\n", len(moves), *from, dest)
+	for i, m := range moves {
+		switch {
+		case i < 5 || i == len(moves)-1:
+			fmt.Printf("  %s -> %s\n", m.Src, m.Dst)
+		case i == 5:
+			fmt.Printf("  ... %d more\n", len(moves)-6)
+		}
+	}
+
+	if !*apply {
+		fmt.Println("\ndry run — nothing changed. Re-run with -apply.")
 		return nil
 	}
-	in, err := os.Open(src)
-	if err != nil {
+	if err := cat.ApplyMove(moves, dest); err != nil {
 		return err
 	}
-	defer in.Close()
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		os.Remove(dst)
-		return err
-	}
-	if err := out.Close(); err != nil {
-		os.Remove(dst)
-		return err
-	}
-	in.Close()
-	return os.Remove(src)
+	fmt.Printf("moved %d files and updated the catalog\n", len(moves))
+	return nil
 }
 
-func boolToInt(b bool) int {
-	if b {
-		return 1
+// output opens a destination file, or stdout when path is empty.
+func output(path string) (*bufio.Writer, func(), error) {
+	if path == "" {
+		w := bufio.NewWriter(os.Stdout)
+		return w, func() { w.Flush() }, nil
 	}
-	return 0
+	f, err := os.Create(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	w := bufio.NewWriter(f)
+	return w, func() { w.Flush(); f.Close() }, nil
 }
 
-func sep(root string) string {
-	if root == "" || strings.HasSuffix(root, `\`) {
-		return ""
-	}
-	return `\`
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }

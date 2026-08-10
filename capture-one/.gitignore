@@ -1,2 +1,2 @@
-# built by `go build -o comove .`
-comove
+# built by `go build -o capture-one .`
+capture-one
