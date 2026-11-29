@@ -10,6 +10,13 @@ import (
 // at the top and yields nothing.
 const rootParent = -1
 
+// Z_ENT numbers for the collection kinds AlbumPaths tells apart.
+const (
+	entAlbum         = 2
+	entProject       = 7
+	entVirtualFolder = 8
+)
+
 // Collection is one node of the catalog's collection tree.
 type Collection struct {
 	PK     int64
@@ -75,6 +82,63 @@ func (c *Catalog) CollectionPaths() (map[int64]string, error) {
 			parts[i], parts[j] = parts[j], parts[i]
 		}
 		paths[col.PK] = strings.Join(parts, "/")
+	}
+	return paths, nil
+}
+
+// autoCollections are the virtual folders Capture One fills by itself. The
+// albums under them are one per import ("Monday, May 12, 2025 09:52:40"), and
+// their names stay in English even when the album names are localised.
+var autoCollections = map[string]bool{"Recent Imports": true, "Recent Captures": true}
+
+// AlbumPaths maps each album and project the user made to its path, with the
+// segments joined by "|" (the separator lightroom:hierarchicalSubject uses)
+// and the "[Collection]" root left out: "Trips|2024 dec lodz".
+//
+// Left out: the root, folders, smart albums (no membership rows), trash, and
+// every album under Recent Imports or Recent Captures.
+func (c *Catalog) AlbumPaths() (map[int64]string, error) {
+	cols, err := c.Collections()
+	if err != nil {
+		return nil, err
+	}
+	byPK := make(map[int64]Collection, len(cols))
+	for _, col := range cols {
+		byPK[col.PK] = col
+	}
+
+	paths := map[int64]string{}
+	for _, col := range cols {
+		if col.Entity != entAlbum && col.Entity != entProject {
+			continue
+		}
+		if col.Parent == rootParent {
+			continue // the "[Collection]" root itself
+		}
+		var parts []string
+		auto := false
+		for cur, guard := col, 0; guard < 64; guard++ {
+			if cur.Parent == rootParent {
+				break // reached the root; its name is not part of the path
+			}
+			if cur.Entity == entVirtualFolder && autoCollections[cur.Name] {
+				auto = true
+				break
+			}
+			parts = append(parts, cur.Name)
+			next, ok := byPK[cur.Parent]
+			if !ok {
+				break
+			}
+			cur = next
+		}
+		if auto || len(parts) == 0 {
+			continue
+		}
+		for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
+			parts[i], parts[j] = parts[j], parts[i]
+		}
+		paths[col.PK] = strings.Join(parts, "|")
 	}
 	return paths, nil
 }

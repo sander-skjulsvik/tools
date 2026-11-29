@@ -80,7 +80,7 @@ func TestJoinWin(t *testing.T) {
 
 func TestRecordXMP(t *testing.T) {
 	r := Record{Rating: 5, ColorLabel: "Purple", Keywords: []string{"marta"}}
-	got := r.XMP()
+	got := r.XMP(XMPOptions{})
 	for _, want := range []string{
 		"<xmp:Rating>5</xmp:Rating>",
 		"<xmp:Label>Purple</xmp:Label>",
@@ -94,7 +94,7 @@ func TestRecordXMP(t *testing.T) {
 	}
 
 	// An unrated, unlabelled image still gets a rating, but no empty elements.
-	plain := Record{}.XMP()
+	plain := Record{}.XMP(XMPOptions{})
 	if !strings.Contains(plain, "<xmp:Rating>0</xmp:Rating>") {
 		t.Error("XMP() should always carry a rating")
 	}
@@ -105,7 +105,7 @@ func TestRecordXMP(t *testing.T) {
 	}
 
 	// Values that would otherwise break the XML must be escaped.
-	esc := Record{Keywords: []string{`a & b <c>`}}.XMP()
+	esc := Record{Keywords: []string{`a & b <c>`}}.XMP(XMPOptions{})
 	if strings.Contains(esc, "a & b <c>") {
 		t.Errorf("XMP() did not escape keyword text:\n%s", esc)
 	}

@@ -70,6 +70,12 @@ type Record struct {
 
 	// Collections are the album paths this record belongs to.
 	Collections []string
+
+	// Albums are the albums and projects the user made that this record is
+	// in, as "|"-separated paths without the root, e.g. "2024 Spill expo".
+	// The import albums Capture One creates by itself are left out; see
+	// AlbumPaths.
+	Albums []string
 }
 
 // recordQuery joins through ZVARIANT.ZCOMBINEDSETTINGS deliberately. The
@@ -97,7 +103,19 @@ ORDER BY i.Z_PK, v.ZINDEX`
 // Records returns every image/variant pair in the catalog, including trashed
 // ones and those whose files are missing; callers filter as they need.
 func (c *Catalog) Records() ([]Record, error) {
-	varColls, imgColls, err := c.membership()
+	collPaths, err := c.CollectionPaths()
+	if err != nil {
+		return nil, err
+	}
+	varColls, imgColls, err := c.membership(collPaths)
+	if err != nil {
+		return nil, err
+	}
+	albumPaths, err := c.AlbumPaths()
+	if err != nil {
+		return nil, err
+	}
+	varAlbums, imgAlbums, err := c.membership(albumPaths)
 	if err != nil {
 		return nil, err
 	}
@@ -169,6 +187,7 @@ func (c *Catalog) Records() ([]Record, error) {
 
 		r.Path, r.WindowsPath = c.resolve(winRoot.s, relPath.s, isRel.i != 0, r.Filename)
 		r.Collections = mergeCollections(varColls[r.VariantPK], imgColls[r.ImagePK])
+		r.Albums = mergeCollections(varAlbums[r.VariantPK], imgAlbums[r.ImagePK])
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -205,13 +224,11 @@ func joinWin(parts ...string) string {
 	return joined
 }
 
-// membership collects album membership. Both tables matter: variants carry the
-// normal case, images carry the auto-generated "Recent Imports" albums.
-func (c *Catalog) membership() (byVariant, byImage map[int64][]string, err error) {
-	paths, err := c.CollectionPaths()
-	if err != nil {
-		return nil, nil, err
-	}
+// membership collects album membership, naming each collection by paths.
+// Collections missing from paths come out as "", which mergeCollections drops.
+// Both tables matter: variants carry the normal case, images carry the
+// auto-generated "Recent Imports" albums.
+func (c *Catalog) membership(paths map[int64]string) (byVariant, byImage map[int64][]string, err error) {
 	byVariant = map[int64][]string{}
 	byImage = map[int64][]string{}
 

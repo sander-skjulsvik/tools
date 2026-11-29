@@ -136,11 +136,17 @@ func (c *Catalog) ApplyMove(moves []Move, dest Dest) error {
 			return fmt.Errorf("after moving %d of %d files: %w (the catalog was not "+
 				"committed; already-moved files must be put back by hand)", i, len(moves), err)
 		}
-		// The XMP sidecar is matched by basename and is not recorded in the
-		// database, so it has to be carried along explicitly.
-		if src := sidecarFor(m.Src); fileExists(src) {
-			if err := moveFile(src, sidecarFor(m.Dst)); err != nil {
-				return fmt.Errorf("moving sidecar %s: %w", src, err)
+		// Sidecars are matched by name and not recorded in the database, so
+		// they have to be carried along explicitly, in both naming forms:
+		// DSCF0001.xmp and DSCF0001.RAF.xmp.
+		for _, sc := range [][2]string{
+			{sidecarFor(m.Src), sidecarFor(m.Dst)},
+			{m.Src + ".xmp", m.Dst + ".xmp"},
+		} {
+			if fileExists(sc[0]) {
+				if err := moveFile(sc[0], sc[1]); err != nil {
+					return fmt.Errorf("moving sidecar %s: %w", sc[0], err)
+				}
 			}
 		}
 	}

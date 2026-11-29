@@ -5,7 +5,7 @@
 //
 //	capture-one validate -catalog CAT.cocatalogdb
 //	capture-one export   -catalog CAT.cocatalogdb -format csv -out export.csv
-//	capture-one xmp      -catalog CAT.cocatalogdb -apply
+//	capture-one xmp      -catalog CAT.cocatalogdb [-out DIR] -apply
 //	capture-one missing  -catalog CAT.cocatalogdb
 //	capture-one move     -catalog CAT.cocatalogdb -from 'Originals\2022\10\9\0' \
 //	                     -to-root '\\TRUENAS\photos' -to-path 'sorted\2022-10' \
@@ -14,9 +14,11 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 
 	captureone "github.com/sander-skjulsvik/tools/capture-one/lib"
 )
@@ -71,7 +73,23 @@ type catalogFlags struct {
 	path     string
 	dir      string
 	winDir   string
+	roots    rootFlag
 	readOnly bool
+}
+
+// rootFlag collects -root 'WINROOT=LOCALDIR' pairs, added on top of
+// captureone.DefaultRoots.
+type rootFlag map[string]string
+
+func (r rootFlag) String() string { return fmt.Sprint(map[string]string(r)) }
+
+func (r rootFlag) Set(v string) error {
+	win, local, ok := strings.Cut(v, "=")
+	if !ok || win == "" || local == "" {
+		return fmt.Errorf(`want WINROOT=LOCALDIR, e.g. 'Z:\=/mnt/z', got %q`, v)
+	}
+	r[win] = local
+	return nil
 }
 
 func (f *catalogFlags) register(fs *flag.FlagSet, readOnly bool) {
@@ -82,6 +100,10 @@ func (f *catalogFlags) register(fs *flag.FlagSet, readOnly bool) {
 			"holding -catalog; set this when working on a copy of the database)")
 	fs.StringVar(&f.winDir, "win-catalog-dir", "",
 		"the catalog directory as Windows spells it, for reporting paths")
+	f.roots = rootFlag{}
+	fs.Var(f.roots, "root",
+		`map a Windows root onto a local directory, 'Z:\=/mnt/z'; repeatable, `+
+			"and added to the built-in ones")
 }
 
 func (f *catalogFlags) open(fs *flag.FlagSet) (*captureone.Catalog, error) {
@@ -89,8 +111,18 @@ func (f *catalogFlags) open(fs *flag.FlagSet) (*captureone.Catalog, error) {
 		fs.Usage()
 		return nil, fmt.Errorf("-catalog is required")
 	}
+	var roots map[string]string
+	if len(f.roots) > 0 {
+		roots = map[string]string{}
+		for k, v := range captureone.DefaultRoots {
+			roots[k] = v
+		}
+		for k, v := range f.roots {
+			roots[k] = v
+		}
+	}
 	return captureone.Open(f.path, captureone.Options{
-		Dir: f.dir, WinDir: f.winDir, ReadOnly: f.readOnly,
+		Dir: f.dir, WinDir: f.winDir, Roots: roots, ReadOnly: f.readOnly,
 	})
 }
 
@@ -176,7 +208,45 @@ func runXMP(args []string) error {
 	var cf catalogFlags
 	cf.register(fs, true)
 	apply := fs.Bool("apply", false, "actually write the sidecars (default: dry run)")
+	naming := fs.String("naming", "ext",
+		`sidecar name: "ext" for DSCF0001.RAF.xmp (one per file, so a RAF and its JPEG `+
+			`stay apart), "base" for DSCF0001.xmp (what Capture One writes)`)
+	albums := fs.String("albums", "c1-album",
+		`write albums and projects as hierarchical keywords under this prefix; "" to leave them out`)
+	outDir := fs.String("out", "",
+		"write sidecars under this directory, mirroring each image's local path, "+
+			"instead of beside the images")
+	dropLabels := fs.String("drop-labels", "",
+		`comma-separated colour labels to leave out, e.g. "Orange,Pink"`)
+	overwrite := fs.Bool("overwrite", false,
+		"replace sidecars that already exist (default: leave them and report them)")
 	fs.Parse(args)
+
+	opts := captureone.XMPOptions{AlbumPrefix: *albums, OutDir: *outDir}
+	known := map[string]bool{}
+	for _, l := range captureone.ColorTags {
+		known[l] = l != ""
+	}
+	for _, l := range strings.Split(*dropLabels, ",") {
+		if l = strings.TrimSpace(l); l == "" {
+			continue
+		}
+		if !known[l] {
+			return fmt.Errorf("-drop-labels: unknown colour label %q", l)
+		}
+		if opts.DropLabels == nil {
+			opts.DropLabels = map[string]bool{}
+		}
+		opts.DropLabels[l] = true
+	}
+	switch *naming {
+	case "ext":
+		opts.Naming = captureone.NamingExt
+	case "base":
+		opts.Naming = captureone.NamingBase
+	default:
+		return fmt.Errorf(`-naming must be "ext" or "base", not %q`, *naming)
+	}
 
 	cat, err := cf.open(fs)
 	if err != nil {
@@ -189,24 +259,69 @@ func runXMP(args []string) error {
 		return err
 	}
 
-	var written, skipped int
+	// Two records aiming at one sidecar would silently overwrite each other.
+	// With -naming base that is every RAF+JPEG pair; write neither of them.
+	var want []captureone.Record
+	claims := map[string]int{}
+	skipped := 0
 	for _, r := range records {
 		if !r.WantsXMP() {
 			skipped++
 			continue
 		}
-		if *apply {
-			if err := r.WriteXMP(); err != nil {
-				return err
+		want = append(want, r)
+		claims[r.SidecarPath(opts)]++
+	}
+
+	var written, collided, existing, withAlbums int
+	var examples []string
+	note := func(s string) {
+		if len(examples) < 5 {
+			examples = append(examples, s)
+		}
+	}
+	for _, r := range want {
+		path := r.SidecarPath(opts)
+		if claims[path] > 1 {
+			collided++
+			note("shared by several images: " + path)
+			continue
+		}
+		if !*apply {
+			if _, err := os.Stat(path); err == nil && !*overwrite {
+				existing++
+				note("already exists: " + path)
+				continue
 			}
+		} else if err := r.WriteXMP(opts, *overwrite); err != nil {
+			if errors.Is(err, captureone.ErrSidecarExists) {
+				existing++
+				note("already exists: " + path)
+				continue
+			}
+			return err
 		}
 		written++
+		if opts.AlbumPrefix != "" && len(r.Albums) > 0 {
+			withAlbums++
+		}
 	}
+
 	verb := "would write"
 	if *apply {
 		verb = "wrote"
 	}
-	fmt.Printf("%s %d sidecars, skipped %d\n", verb, written, skipped)
+	fmt.Printf("%s %d sidecars (%d with albums), skipped %d (trashed, missing or "+
+		"not the first variant)\n", verb, written, withAlbums, skipped)
+	if collided > 0 {
+		fmt.Printf("left out %d whose sidecar name another image shares; use -naming ext\n", collided)
+	}
+	if existing > 0 {
+		fmt.Printf("left %d existing sidecars alone; -overwrite replaces them\n", existing)
+	}
+	for _, e := range examples {
+		fmt.Println("  " + e)
+	}
 	return nil
 }
 

@@ -251,23 +251,38 @@ reading, and ratings/labels/keywords come across.
 The catch: **those sidecars go stale.** In this catalog every image tagged Blue
 has a sidecar written before the tag, with no `<xmp:Label>` at all. The database
 is authoritative; the sidecars are a snapshot from whenever Capture One last
-synced. So regenerate them first:
+synced. So regenerate them from the database:
 
 ```bash
-./capture-one xmp -catalog CAT.cocatalogdb          # dry run: how many
-./capture-one xmp -catalog CAT.cocatalogdb -apply   # overwrite from the DB
+# dry run into a scratch tree first, then look at a few sidecars
+./capture-one xmp -catalog CAT.cocatalogdb -out /tmp/xmp-test
+./capture-one xmp -catalog CAT.cocatalogdb -out /tmp/xmp-test -apply
+
+# then for real, beside the photos
+./capture-one xmp -catalog CAT.cocatalogdb -drop-labels Orange,Pink -apply
 ```
 
-This writes rating, colour label, keywords, title and description, matching what
-Capture One produces for the same image. It only writes next to files that
-exist, skips trashed images, and only for the first variant — further variants
-have no file of their own to sit beside.
+This writes rating, colour label, keywords, title, description and albums. It
+only writes next to files that exist, skips trashed images, and only for the
+first variant — further variants have no file of their own to sit beside.
 
-What does **not** survive the trip: albums, and adjustments. Albums are a catalog
-concept with no XMP equivalent — export them from the `collections` column of
-the CSV and rebuild them as digiKam tags or albums. Adjustments are Capture
-One's own slider values in `ZVARIANTLAYER` and mean nothing to digiKam; if you
-want the edited look you have to render out processed files.
+| Flag | Default | |
+|---|---|---|
+| `-naming` | `ext` | `ext` writes `DSCF0001.RAF.xmp`; `base` writes `DSCF0001.xmp`, as Capture One does. With `base` a RAF and the JPEG shot with it share one sidecar — 44 238 images in the main catalog — so `base` leaves every such image out rather than let one overwrite the other |
+| `-albums` | `c1-album` | albums and projects become `c1-album\|<path>` in `lightroom:hierarchicalSubject` (not `dc:subject`, where they would show up as loose top-level tags). The per-import albums under *Recent Imports* / *Recent Captures* are left out. `""` writes no albums |
+| `-drop-labels` | none | colour labels to leave out. darktable has five colours, so Orange and Pink have nowhere to go |
+| `-out DIR` | beside the image | write into DIR followed by the image's local path instead |
+| `-overwrite` | off | existing sidecars are left alone and counted otherwise. A `.RAF.xmp` may be darktable's own, holding its edit history |
+| `-root WIN=LOCAL` | | map a Windows root on top of `DefaultRoots`, e.g. `-root 'E:\=/mnt/e'` |
+
+With `-naming ext`, Capture One's own `DSCF0001.xmp` files are still lying next
+to the photos, and digiKam reads `DSCF0001.xmp` *before* `DSCF0001.RAF.xmp`.
+Move them aside before pointing digiKam at the folders.
+
+What does **not** survive the trip: smart albums (no membership rows, only
+rules) and adjustments. Adjustments are Capture One's own slider values in
+`ZVARIANTLAYER` and mean nothing to digiKam; if you want the edited look you
+have to render out processed files.
 
 ---
 

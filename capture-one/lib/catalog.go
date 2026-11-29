@@ -18,8 +18,11 @@ import (
 // onto the places they are mounted on this machine.
 var DefaultRoots = map[string]string{
 	`\\TRUENAS\photos`: "/mnt/truenas/photos",
-	`P:\`:              "/mnt/p",
-	`C:\`:              "/mnt/c",
+	// Z: is the same TrueNAS share mapped as a drive letter; newer catalogs
+	// store it that way.
+	`Z:\`: "/mnt/truenas/photos",
+	`P:\`: "/mnt/p",
+	`C:\`: "/mnt/c",
 }
 
 // Options configure how a catalog's stored paths are resolved.

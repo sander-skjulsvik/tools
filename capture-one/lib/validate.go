@@ -108,14 +108,16 @@ var requiredColumns = map[string][]string{
 // expectedEntities are the Z_ENT values this package hardcodes, and the names
 // ZENTITIES must still give them.
 var expectedEntities = map[int64]string{
-	entPathLocation: "PathLocation",
-	12:              "Image",
-	15:              "Variant",
-	17:              "VariantAdjustmentLayer",
-	18:              "VariantDefaultLayer",
-	20:              "VariantCombinedLayer",
-	2:               "AlbumCollection",
-	11:              "TrashCollection",
+	entPathLocation:  "PathLocation",
+	12:               "Image",
+	15:               "Variant",
+	17:               "VariantAdjustmentLayer",
+	18:               "VariantDefaultLayer",
+	20:               "VariantCombinedLayer",
+	entAlbum:         "AlbumCollection",
+	entProject:       "ProjectCollection",
+	entVirtualFolder: "VirtualFolderCollection",
+	11:               "TrashCollection",
 }
 
 // Validate runs every check against the catalog.
