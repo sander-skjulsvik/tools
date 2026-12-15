@@ -21,6 +21,13 @@ publicip:
 tls-check:
 	go build -o bin/tls-check ./tls-check/
 
+.PHONY: printer-maintenance printer-maintenance-image
+printer-maintenance:
+	go build -o bin/printer-maintenance ./printer-maintenance/
+
+printer-maintenance-image:
+	docker build -t printer-maintenance-$(DATE) --build-arg GO_VERSION=$$(grep -m1 '^go ' go.mod | cut -d' ' -f2) -f containerfiles/printer-maintenance.containerfile .
+
 .PHONY: install install-publicip install-tls-check
 install: install-publicip install-tls-check
 
