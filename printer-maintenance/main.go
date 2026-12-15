@@ -108,6 +108,7 @@ func report(ctx context.Context, cfg *Config, log *slog.Logger, rep *Report, run
 		"error", rep.Error, "job_id", rep.JobID, "job_state", rep.JobState,
 		"printer_state", rep.PrinterState, "state_reasons", rep.StateReasons,
 		"low_inks", rep.LowInks(), "inks", rep.Inks)
+	logInkLevels(ctx, log, rep)
 
 	if cfg.NotifyOn == "problems" && rep.Severity() == "ok" {
 		return runErr
@@ -135,6 +136,21 @@ func report(ctx context.Context, cfg *Config, log *slog.Logger, rep *Report, run
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// logInkLevels writes one "ink level" line per ink with a known level, so a
+// log store can graph them: Loki's json parser skips arrays such as "inks"
+// in the report line. The value is "percent" because "level" is the log
+// level's key.
+func logInkLevels(ctx context.Context, log *slog.Logger, rep *Report) {
+	for _, ink := range rep.Inks {
+		if ink.Level < 0 {
+			continue // unknown to the printer; shown as "?" in the report
+		}
+		log.LogAttrs(ctx, slog.LevelInfo, "ink level",
+			slog.String("printer", rep.Printer), slog.String("ink", ink.Name),
+			slog.Int("percent", ink.Level), slog.Bool("low", ink.Low))
+	}
 }
 
 func writePage(args []string) error {

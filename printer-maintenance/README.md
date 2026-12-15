@@ -48,6 +48,21 @@ Environment variables only, so the same image works with an `.env` file or a Kub
 
 Give the printer a fixed IP (a DHCP reservation in the router). Discovery over mDNS doesn't reach into containers.
 
+## Logs
+
+Each run writes a `printer report` line, then one `ink level` line per ink whose level the printer knows. With `LOG_FORMAT=json`:
+
+```json
+{"level":"INFO","msg":"printer report","printer":"EPSON ET-8550 Series","severity":"warning","printing":true,"printed":true,"error":"","job_id":42,"low_inks":["Cyan"],...}
+{"level":"INFO","msg":"ink level","printer":"EPSON ET-8550 Series","ink":"Cyan","percent":20,"low":true}
+```
+
+`severity` is `ok`, `warning` (low ink or a printer alert) or `error` (the run failed). The ink lines exist so a log store can graph them; Loki's `json` parser skips arrays such as `inks`. In Loki:
+
+```logql
+max by (ink) (max_over_time({namespace="printer-maintenance"} | json | msg="ink level" | unwrap percent [1d]))
+```
+
 ## Docker compose
 
 The [`compose/`](compose/) folder is a complete setup:

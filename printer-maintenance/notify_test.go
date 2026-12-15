@@ -140,3 +140,26 @@ func TestStatusFailureSubject(t *testing.T) {
 		t.Errorf("text:\n%s", rep.Text())
 	}
 }
+
+func TestLogInkLevels(t *testing.T) {
+	var buf strings.Builder
+	log := slog.New(slog.NewJSONHandler(&buf, nil))
+	rep := testReport()
+	rep.Inks = append(rep.Inks, Ink{Name: "Gray", Level: -2})
+	logInkLevels(context.Background(), log, rep)
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("want one line per known ink, got:\n%s", buf.String())
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &got); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"level": "INFO", "msg": "ink level", "printer": "ET-8550", "ink": "Cyan", "percent": 20.0, "low": true}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %v, want %v (line %s)", k, got[k], v, lines[0])
+		}
+	}
+}
