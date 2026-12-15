@@ -150,7 +150,7 @@ func TestRunRefusesPrinterWithoutJPEG(t *testing.T) {
 	if f.document != nil {
 		t.Error("a job was sent anyway")
 	}
-	if rep.Printed || rep.PrintError == "" || !strings.HasPrefix(rep.Subject(), "[EPSON ET-8550 Series] PRINT FAILED") {
+	if rep.Printed || rep.Error == "" || !strings.HasPrefix(rep.Subject(), "[EPSON ET-8550 Series] PRINT FAILED") {
 		t.Errorf("report = %+v, subject %q", rep, rep.Subject())
 	}
 }

@@ -45,9 +45,17 @@ type Runner struct {
 // The report is filled in as far as the run got, also when it returns an
 // error, so a failure can still be reported.
 func (r *Runner) Run(ctx context.Context) (*Report, error) {
-	rep := &Report{Time: r.Now(), InkLowPercent: r.Config.InkLowPercent, Printer: r.Config.PrinterLabel}
+	rep, err := r.run(ctx)
+	if rep.Printer == "" {
+		rep.Printer = "Printer"
+	}
+	return rep, err
+}
+
+func (r *Runner) run(ctx context.Context) (*Report, error) {
+	rep := &Report{Time: r.Now(), InkLowPercent: r.Config.InkLowPercent, Printer: r.Config.PrinterLabel, Printing: true}
 	fail := func(err error) (*Report, error) {
-		rep.PrintError = err.Error()
+		rep.Error = err.Error()
 		return rep, err
 	}
 
@@ -99,7 +107,12 @@ func (r *Runner) Status(ctx context.Context) (*Report, error) {
 	rep := &Report{Time: r.Now(), InkLowPercent: r.Config.InkLowPercent, Printer: r.Config.PrinterLabel}
 	attrs, err := r.Client.GetPrinterAttributes(ctx, statusAttributes...)
 	if err != nil {
-		return rep, fmt.Errorf("printer unreachable: %w", err)
+		err = fmt.Errorf("printer unreachable: %w", err)
+		rep.Error = err.Error()
+		if rep.Printer == "" {
+			rep.Printer = "Printer"
+		}
+		return rep, err
 	}
 	rep.fillStatus(attrs)
 	return rep, nil

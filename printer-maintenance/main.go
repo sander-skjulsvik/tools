@@ -1,6 +1,6 @@
 // printer-maintenance prints a small, low-ink test page on an inkjet printer so
 // its nozzles don't dry out, then reports whether it printed and the ink
-// levels: always to the log, and by email when SMTP is configured.
+// levels: always to the log, and by email and to Discord when configured.
 //
 // It talks IPP straight to the printer, so it needs no CUPS and no driver.
 // Run `run` once from a scheduler (a Kubernetes CronJob, cron), or `daemon` to
@@ -69,22 +69,22 @@ func run(ctx context.Context, command string, args []string) error {
 	switch command {
 	case "run":
 		rep, err := runner.Run(ctx)
-		return report(cfg, log, rep, err)
+		return report(ctx, cfg, log, rep, err)
 	case "status":
 		fs := flag.NewFlagSet("status", flag.ContinueOnError)
-		email := fs.Bool("email", false, "also send the report by email")
+		notify := fs.Bool("notify", false, "also send the report by email and to Discord, if configured")
 		if err := fs.Parse(args); err != nil {
 			return err
 		}
-		if !*email {
-			cfg.Mail = nil
+		if !*notify {
+			cfg.Mail, cfg.DiscordURL = nil, ""
 		}
 		rep, err := runner.Status(ctx)
-		return report(cfg, log, rep, err)
+		return report(ctx, cfg, log, rep, err)
 	case "daemon":
 		return daemon(ctx, cfg, log, func(ctx context.Context) {
 			rep, err := runner.Run(ctx)
-			if err := report(cfg, log, rep, err); err != nil {
+			if err := report(ctx, cfg, log, rep, err); err != nil {
 				log.Error("run failed", "error", err)
 			}
 		})
@@ -93,34 +93,48 @@ func run(ctx context.Context, command string, args []string) error {
 	}
 }
 
-// report logs the report, emails it when mail is configured, and returns the
-// run's error, or the email's.
-func report(cfg *Config, log *slog.Logger, rep *Report, runErr error) error {
-	fmt.Println(rep.Text())
-	level := slog.LevelInfo
-	if runErr != nil {
-		level = slog.LevelError
-	} else if len(rep.LowInks()) > 0 || len(rep.StateReasons) > 0 {
-		level = slog.LevelWarn
+// report logs the report and sends it to every configured channel (email,
+// Discord), unless NOTIFY_ON=problems and there is nothing wrong. It returns
+// the run's error joined with any sending errors: one channel failing doesn't
+// stop the others.
+func report(ctx context.Context, cfg *Config, log *slog.Logger, rep *Report, runErr error) error {
+	if runErr != nil && rep.Error == "" {
+		rep.Error = runErr.Error()
 	}
-	log.Log(context.Background(), level, "printer report",
-		"printer", rep.Printer, "printed", rep.Printed, "print_error", rep.PrintError,
-		"job_id", rep.JobID, "job_state", rep.JobState,
+	fmt.Println(rep.Text())
+	level := map[string]slog.Level{"ok": slog.LevelInfo, "warning": slog.LevelWarn, "error": slog.LevelError}[rep.Severity()]
+	log.Log(ctx, level, "printer report",
+		"printer", rep.Printer, "severity", rep.Severity(), "printing", rep.Printing, "printed", rep.Printed,
+		"error", rep.Error, "job_id", rep.JobID, "job_state", rep.JobState,
 		"printer_state", rep.PrinterState, "state_reasons", rep.StateReasons,
 		"low_inks", rep.LowInks(), "inks", rep.Inks)
 
-	if cfg.Mail == nil {
+	if cfg.NotifyOn == "problems" && rep.Severity() == "ok" {
 		return runErr
 	}
-	msg, err := buildMessage(cfg.Mail.From, cfg.Mail.To, rep.Subject(), rep.Text(), time.Now())
-	if err == nil {
-		err = sendMail(cfg.Mail, msg)
+	errs := []error{runErr}
+	if cfg.Mail != nil {
+		msg, err := buildMessage(cfg.Mail.From, cfg.Mail.To, rep.Subject(), rep.Text(), time.Now())
+		if err == nil {
+			err = sendMail(cfg.Mail, msg)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("sending the report by email: %w", err))
+		} else {
+			log.Info("report emailed", "to", cfg.Mail.To)
+		}
 	}
-	if err != nil {
-		return errors.Join(runErr, fmt.Errorf("sending the report by email: %w", err))
+	if cfg.DiscordURL != "" {
+		// Not the shutdown context: a report about a failed run should still go out.
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := sendDiscord(dctx, discordClient, cfg.DiscordURL, rep); err != nil {
+			errs = append(errs, fmt.Errorf("sending the report to Discord: %w", err))
+		} else {
+			log.Info("report posted to Discord")
+		}
 	}
-	log.Info("report emailed", "to", cfg.Mail.To)
-	return runErr
+	return errors.Join(errs...)
 }
 
 func writePage(args []string) error {

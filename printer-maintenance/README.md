@@ -1,12 +1,12 @@
 # printer-maintenance
 
-Keeps an inkjet printer's nozzles from drying out by printing a small, low-ink test page on a schedule. After each page it reports whether the page printed, the printer's state and its ink levels: always to the log, and by email when SMTP is set up.
+Keeps an inkjet printer's nozzles from drying out by printing a small, low-ink test page on a schedule. After each page it reports whether the page printed, the printer's state and its ink levels: always to the log, and to Discord and/or by email when set up.
 
 Written for the Epson EcoTank ET-8500 and ET-8550. It should work with any printer that supports IPP Everywhere or AirPrint and accepts JPEG.
 
 - **No CUPS, no driver.** It talks IPP straight to the printer: `Get-Printer-Attributes`, `Print-Job` with a JPEG, then `Get-Job-Attributes` until the job ends.
 - **It reports real outcomes.** It waits for the job to finish instead of trusting that the printer accepted it. A job that hasn't finished after `JOB_TIMEOUT` (an empty paper tray, for example) is canceled and reported as failed, so stuck pages don't pile up from week to week.
-- **It fails loudly.** Bad configuration stops it at start. A failed print or a failed email gives a non-zero exit, after the report has been logged and, if possible, sent.
+- **It fails loudly.** Bad configuration stops it at start. A failed print or a failed notification gives a non-zero exit, after the report has been logged and sent wherever possible (one channel failing doesn't stop the other).
 
 The page has a band of thin lines in each of cyan, magenta, yellow, black, red, green and blue, a grey ramp for the grey and photo black inks, and small swatches. It fills the top 60% of the page with thin lines rather than solid fills, so it uses little ink. A white streak across a band means a blocked nozzle; then run a head cleaning from the printer's menu. To see the page without printing it:
 
@@ -20,7 +20,7 @@ go run ./printer-maintenance page -o page.jpg
 |---|---|
 | `run` | Print the page once and report. For a Kubernetes CronJob or cron. The image's default |
 | `daemon` | Stay running and `run` on `SCHEDULE`. For docker compose |
-| `status [-email]` | Report state and ink levels without printing |
+| `status [-notify]` | Report state and ink levels without printing; `-notify` also sends it to Discord/email |
 | `page [-o file] [-paper A4] [-title name]` | Write the page to a JPEG without a printer |
 
 ## Configuration
@@ -39,6 +39,8 @@ Environment variables only, so the same image works with an `.env` file or a Kub
 | `STATE_FILE` | none | `daemon` only. Where the last run time is kept, so a run missed while the machine was off happens at the next start |
 | `TZ` | UTC | Time zone, e.g. `Europe/Berlin` |
 | `LOG_FORMAT` | `text` | `json` for log collectors such as Loki |
+| `NOTIFY_ON` | `always` | `problems` sends to Discord/email only on a failure, low ink or a printer alert |
+| `DISCORD_WEBHOOK_URL` | none | Post the report to a Discord channel (*Edit Channel → Integrations → Webhooks*). It is a secret: anyone with it can post to the channel. Mentions are disabled |
 | `SMTP_HOST` | none | Set it to email the report; then `MAIL_FROM` and `MAIL_TO` are required |
 | `SMTP_PORT` | `587` | 587 uses STARTTLS, 465 implicit TLS. Mail is never sent without TLS |
 | `SMTP_USERNAME`, `SMTP_PASSWORD` | none | For Gmail, an app password |
@@ -65,7 +67,7 @@ docker compose -f compose/compose.yaml run --rm printer-maintenance run
 
 ## Kubernetes
 
-Run `run` from a CronJob with `restartPolicy: Never` and `concurrencyPolicy: Forbid`. Put the SMTP settings in a Secret loaded with `envFrom`, set `LOG_FORMAT=json`, and allow egress to the printer on TCP 631 (plus the SMTP port if email is on).
+Run `run` from a CronJob with `restartPolicy: Never`, `concurrencyPolicy: Forbid` and `backoffLimit: 0` (a retry would print a second page). Put `DISCORD_WEBHOOK_URL` and/or the SMTP settings in a Secret loaded with `envFrom`, set `LOG_FORMAT=json`, and allow egress to the printer on TCP 631, plus 443 for Discord or the SMTP port for email.
 
 ## Image
 

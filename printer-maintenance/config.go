@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -20,7 +21,9 @@ type Config struct {
 	Schedule      string        // SCHEDULE: cron expression for `daemon`; default "0 9 * * 1"
 	StateFile     string        // STATE_FILE: optional, lets `daemon` catch up on a missed run
 	LogFormat     string        // LOG_FORMAT: text (default) or json
+	NotifyOn      string        // NOTIFY_ON: always (default) or problems (warnings and failures only)
 	Mail          *MailConfig   // nil when SMTP_HOST is unset
+	DiscordURL    string        // DISCORD_WEBHOOK_URL: optional, https only; a secret
 }
 
 // MailConfig is set when SMTP_HOST is set; then MAIL_FROM and MAIL_TO are
@@ -50,6 +53,8 @@ func loadConfig(getenv func(string) string) (*Config, error) {
 		Schedule:     get("SCHEDULE", "0 9 * * 1"),
 		StateFile:    get("STATE_FILE", ""),
 		LogFormat:    get("LOG_FORMAT", "text"),
+		NotifyOn:     get("NOTIFY_ON", "always"),
+		DiscordURL:   get("DISCORD_WEBHOOK_URL", ""),
 	}
 	if c.PrinterURI == "" {
 		errs = append(errs, errors.New("PRINTER_URI is required, e.g. ipp://192.168.1.20/ipp/print"))
@@ -67,6 +72,15 @@ func loadConfig(getenv func(string) string) (*Config, error) {
 	}
 	if c.JobTimeout, err = time.ParseDuration(get("JOB_TIMEOUT", "5m")); err != nil || c.JobTimeout <= 0 {
 		errs = append(errs, fmt.Errorf("JOB_TIMEOUT %q: want a duration such as 5m", getenv("JOB_TIMEOUT")))
+	}
+	if c.NotifyOn != "always" && c.NotifyOn != "problems" {
+		errs = append(errs, fmt.Errorf("NOTIFY_ON %q: use always or problems", c.NotifyOn))
+	}
+	if c.DiscordURL != "" {
+		// The URL holds the webhook's token: never echo it in an error.
+		if u, err := url.Parse(c.DiscordURL); err != nil || u.Scheme != "https" || u.Host == "" {
+			errs = append(errs, errors.New("DISCORD_WEBHOOK_URL must be an https:// webhook URL"))
+		}
 	}
 	if c.LogFormat != "text" && c.LogFormat != "json" {
 		errs = append(errs, fmt.Errorf("LOG_FORMAT %q: use text or json", c.LogFormat))

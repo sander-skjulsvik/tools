@@ -13,8 +13,9 @@ import (
 type Report struct {
 	Time          time.Time `json:"time"`
 	Printer       string    `json:"printer"`
+	Printing      bool      `json:"printing"` // a print was attempted (run), not only a status check
 	Printed       bool      `json:"printed"`
-	PrintError    string    `json:"print_error,omitempty"`
+	Error         string    `json:"error,omitempty"`
 	JobID         int       `json:"job_id,omitempty"`
 	JobState      string    `json:"job_state,omitempty"`
 	PrinterState  string    `json:"printer_state,omitempty"`
@@ -80,11 +81,26 @@ func (r *Report) LowInks() []string {
 	return out
 }
 
-// Subject is the email subject: OK, or what needs attention.
+// Severity is "error" when the run failed, "warning" when it worked but
+// something needs attention (low ink, a printer alert), else "ok".
+func (r *Report) Severity() string {
+	switch {
+	case r.Error != "":
+		return "error"
+	case len(r.LowInks()) > 0 || len(r.StateReasons) > 0:
+		return "warning"
+	}
+	return "ok"
+}
+
+// Subject is the notification title: OK, or what needs attention.
 func (r *Report) Subject() string {
 	var tags []string
-	if !r.Printed && r.PrintError != "" {
+	switch {
+	case r.Error != "" && r.Printing:
 		tags = append(tags, "PRINT FAILED")
+	case r.Error != "":
+		tags = append(tags, "STATUS FAILED")
 	}
 	if low := r.LowInks(); len(low) > 0 {
 		tags = append(tags, "LOW INK: "+strings.Join(low, ", "))
@@ -105,8 +121,10 @@ func (r *Report) Text() string {
 	switch {
 	case r.Printed:
 		fmt.Fprintf(&b, "Maintenance page: printed (job %d)\n", r.JobID)
-	case r.PrintError != "":
-		fmt.Fprintf(&b, "Maintenance page: FAILED - %s\n", r.PrintError)
+	case r.Error != "" && r.Printing:
+		fmt.Fprintf(&b, "Maintenance page: FAILED - %s\n", r.Error)
+	case r.Error != "":
+		fmt.Fprintf(&b, "Status check: FAILED - %s\n", r.Error)
 	default:
 		b.WriteString("Maintenance page: not printed (status only)\n")
 	}
