@@ -27,6 +27,7 @@ jobs:
           - { name: isodate-nest, path: ./isodate-nest }
           - { name: location-timeline, path: ./location-timeline }
           - { name: publicip, path: ./publicip }
+          - { name: printer-maintenance, path: ./printer-maintenance }
           - { name: tls-check, path: ./tls-check }
         arch: [amd64, arm64, arm]
         os: [windows, linux, darwin, freebsd]

@@ -1,0 +1,16 @@
+# Prints the maintenance page every Monday at 09:00 and emails the report.
+# Copy this folder, fill in .env (from .env.example), then: docker compose up -d
+services:
+  printer-maintenance:
+    image: ghcr.io/sander-skjulsvik/tools/printer-maintenance:latest
+    command: ["daemon"]
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Catch up on a run missed while this machine was off.
+      STATE_FILE: /state/last-run
+    volumes:
+      - state:/state
+
+volumes:
+  state:
