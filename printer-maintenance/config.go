@@ -7,12 +7,15 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/sander-skjulsvik/tools/printer-maintenance/ipp"
 )
 
 // Config comes from environment variables only, so the same image works under
 // docker compose (env_file) and Kubernetes (env / envFrom a Secret).
 type Config struct {
-	PrinterURI    string        // PRINTER_URI, required: ipp://192.168.1.20/ipp/print
+	PrinterURI    string        // PRINTER_URI, required: ipp:// or ipps://192.168.1.20/ipp/print
+	PrinterCert   []byte        // PRINTER_TLS_SHA256: required with ipps://, the pinned certificate fingerprint
 	PrinterLabel  string        // PRINTER_LABEL: name in reports; default printer-make-and-model
 	Paper         Paper         // PAPER_SIZE: A4 (default) or Letter
 	Quality       int           // PRINT_QUALITY: draft, normal (default) or high, as IPP enum 3/4/5
@@ -56,10 +59,21 @@ func loadConfig(getenv func(string) string) (*Config, error) {
 		NotifyOn:     get("NOTIFY_ON", "always"),
 		DiscordURL:   get("DISCORD_WEBHOOK_URL", ""),
 	}
-	if c.PrinterURI == "" {
-		errs = append(errs, errors.New("PRINTER_URI is required, e.g. ipp://192.168.1.20/ipp/print"))
-	}
 	var err error
+	pin := get("PRINTER_TLS_SHA256", "")
+	if c.PrinterURI == "" {
+		errs = append(errs, errors.New("PRINTER_URI is required, e.g. ipps://192.168.1.20/ipp/print"))
+	} else if _, err := ipp.HTTPURL(c.PrinterURI); err != nil {
+		errs = append(errs, fmt.Errorf("PRINTER_URI: %w", err))
+	} else if strings.HasPrefix(c.PrinterURI, "ipps://") {
+		if pin == "" {
+			errs = append(errs, errors.New("PRINTER_TLS_SHA256 is required with ipps://: run `printer-maintenance fingerprint` to read the printer's certificate"))
+		} else if c.PrinterCert, err = ipp.ParseFingerprint(pin); err != nil {
+			errs = append(errs, fmt.Errorf("PRINTER_TLS_SHA256: %w", err))
+		}
+	} else if pin != "" {
+		errs = append(errs, errors.New("PRINTER_TLS_SHA256 is set but PRINTER_URI is ipp://, which isn't encrypted: use ipps://"))
+	}
 	if c.Paper, err = paperByName(get("PAPER_SIZE", "A4")); err != nil {
 		errs = append(errs, fmt.Errorf("PAPER_SIZE: %w", err))
 	}

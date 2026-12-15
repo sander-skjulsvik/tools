@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,6 +22,7 @@ type Report struct {
 	PrinterState  string    `json:"printer_state,omitempty"`
 	StateReasons  []string  `json:"state_reasons,omitempty"`
 	Inks          []Ink     `json:"inks,omitempty"`
+	Formats       []string  `json:"formats,omitempty"` // document formats the printer accepts
 	InkLowPercent int       `json:"ink_low_percent"`
 }
 
@@ -51,6 +53,7 @@ func (r *Report) fillStatus(a ipp.Attrs) {
 			r.StateReasons = append(r.StateReasons, reason)
 		}
 	}
+	r.Formats = a.Strings("document-format-supported")
 	names, levels := a.Strings("marker-names"), a.Ints("marker-levels")
 	colors, types := a.Strings("marker-colors"), a.Strings("marker-types")
 	r.Inks = nil
@@ -127,6 +130,13 @@ func (r *Report) Text() string {
 		fmt.Fprintf(&b, "Status check: FAILED - %s\n", r.Error)
 	default:
 		b.WriteString("Maintenance page: not printed (status only)\n")
+		if len(r.Formats) > 0 {
+			ok := "yes"
+			if !slices.Contains(r.Formats, "image/jpeg") {
+				ok = "NO, so `run` can't print"
+			}
+			fmt.Fprintf(&b, "Accepts JPEG:     %s (%s)\n", ok, strings.Join(r.Formats, ", "))
+		}
 	}
 	if r.PrinterState != "" {
 		fmt.Fprintf(&b, "Printer state:    %s\n", r.PrinterState)

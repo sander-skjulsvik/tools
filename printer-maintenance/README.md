@@ -4,7 +4,7 @@ Keeps an inkjet printer's nozzles from drying out by printing a small, low-ink t
 
 Written for the Epson EcoTank ET-8500 and ET-8550. It should work with any printer that supports IPP Everywhere or AirPrint and accepts JPEG.
 
-- **No CUPS, no driver.** It talks IPP straight to the printer: `Get-Printer-Attributes`, `Print-Job` with a JPEG, then `Get-Job-Attributes` until the job ends.
+- **No CUPS, no driver.** It talks IPP straight to the printer, over TLS (`ipps://`) with the printer's certificate pinned, or plain `ipp://`: `Get-Printer-Attributes`, `Print-Job` with a JPEG, then `Get-Job-Attributes` until the job ends.
 - **It reports real outcomes.** It waits for the job to finish instead of trusting that the printer accepted it. A job that hasn't finished after `JOB_TIMEOUT` (an empty paper tray, for example) is canceled and reported as failed, so stuck pages don't pile up from week to week.
 - **It fails loudly.** Bad configuration stops it at start. A failed print or a failed notification gives a non-zero exit, after the report has been logged and sent wherever possible (one channel failing doesn't stop the other).
 
@@ -14,13 +14,28 @@ The page has a band of thin lines in each of cyan, magenta, yellow, black, red, 
 go run ./printer-maintenance page -o page.jpg
 ```
 
+## Encryption
+
+Recent Epsons refuse plain IPP: they answer `426 Upgrade Required`, and the tool says to use `ipps://`. Printers serve a self-signed certificate, which no CA can vouch for, so instead of skipping the check the tool **pins** it:
+
+```bash
+PRINTER_URI=ipps://192.168.1.20/ipp/print printer-maintenance fingerprint
+# certificate: CN=EPSONxxxxxx,O=SEIKO EPSON CORP.
+# PRINTER_TLS_SHA256=AB:CD:...
+```
+
+Check the fingerprint against the printer's own Web Config page if you want to be sure, then set `PRINTER_TLS_SHA256`. If the printer ever makes itself a new certificate (after a factory reset, say), runs fail with an error naming the new fingerprint.
+
+Epson reports inks by code: `MB` (matte black, pigment), `PB` (photo black), `C`, `M`, `Y`, `GY` (grey) on the ET-8550.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `run` | Print the page once and report. For a Kubernetes CronJob or cron. The image's default |
 | `daemon` | Stay running and `run` on `SCHEDULE`. For docker compose |
-| `status [-notify]` | Report state and ink levels without printing; `-notify` also sends it to Discord/email |
+| `status [-notify]` | Report state, ink levels and whether the printer accepts JPEG, without printing; `-notify` also sends it to Discord/email |
+| `fingerprint` | Show an `ipps://` printer's certificate fingerprint, for `PRINTER_TLS_SHA256` |
 | `page [-o file] [-paper A4] [-title name]` | Write the page to a JPEG without a printer |
 
 ## Configuration
@@ -29,7 +44,8 @@ Environment variables only, so the same image works with an `.env` file or a Kub
 
 | Variable | Default | |
 |---|---|---|
-| `PRINTER_URI` | required | `ipp://<printer-ip>/ipp/print`. Port 631 unless given. `ipps://` isn't supported |
+| `PRINTER_URI` | required | `ipps://<printer-ip>/ipp/print` (or `ipp://` if the printer allows it unencrypted). Port 631 unless given |
+| `PRINTER_TLS_SHA256` | required with `ipps://` | The printer's certificate fingerprint, from `fingerprint`. Only that certificate is trusted |
 | `PRINTER_LABEL` | `printer-make-and-model` | Name on the page and in reports |
 | `PAPER_SIZE` | `A4` | `A4` or `Letter` |
 | `PRINT_QUALITY` | `normal` | `draft`, `normal` or `high` |

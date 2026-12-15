@@ -2,8 +2,13 @@ package ipp
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -111,9 +116,68 @@ func TestNewClient(t *testing.T) {
 			t.Errorf("%s -> %s, want %s", uri, c.httpURL, want)
 		}
 	}
-	for _, uri := range []string{"ipps://printer.example.org/ipp/print", "http://printer.example.org/", "ipp:///ipp/print"} {
+	if c, err := NewClient("ipps://printer.example.org/ipp/print", "test", nil); err != nil || c.httpURL != "https://printer.example.org:631/ipp/print" {
+		t.Errorf("ipps:// -> %v, %v", c, err)
+	}
+	for _, uri := range []string{"http://printer.example.org/", "ipp:///ipp/print"} {
 		if _, err := NewClient(uri, "test", nil); err == nil {
 			t.Errorf("%s: no error", uri)
 		}
+	}
+}
+
+func TestPinnedTLS(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp := &Message{Version: 0x0200, RequestID: 1}
+		resp.Add(TagOperationGroup, TagCharset, "attributes-charset", "utf-8")
+		resp.Add(TagPrinterGroup, TagText, "printer-make-and-model", "Test Printer")
+		w.Header().Set("Content-Type", "application/ipp")
+		_, _ = w.Write(resp.Encode())
+	}))
+	defer srv.Close()
+	uri := "ipps://" + strings.TrimPrefix(srv.URL, "https://") + "/ipp/print"
+	right := sha256.Sum256(srv.Certificate().Raw)
+	wrong := sha256.Sum256([]byte("another certificate"))
+
+	client := func(pin []byte) *Client {
+		c, err := NewClient(uri, "test", &http.Client{Transport: &http.Transport{TLSClientConfig: PinnedTLSConfig(pin)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	attrs, err := client(right[:]).GetPrinterAttributes(context.Background(), "printer-make-and-model")
+	if err != nil || attrs.String("printer-make-and-model") != "Test Printer" {
+		t.Fatalf("pinned certificate refused: %v", err)
+	}
+	_, err = client(wrong[:]).GetPrinterAttributes(context.Background(), "printer-make-and-model")
+	if err == nil || !strings.Contains(err.Error(), Fingerprint(srv.Certificate().Raw)) {
+		t.Errorf("wrong pin: err = %v, want the offered fingerprint named", err)
+	}
+
+	fp, _, err := FetchFingerprint(context.Background(), uri)
+	if err != nil || fp != Fingerprint(srv.Certificate().Raw) {
+		t.Errorf("FetchFingerprint = %s, %v", fp, err)
+	}
+	if b, err := ParseFingerprint(strings.ToLower(strings.ReplaceAll(fp, ":", ""))); err != nil || !bytes.Equal(b, right[:]) {
+		t.Errorf("ParseFingerprint without colons: %x, %v", b, err)
+	}
+	if _, err := ParseFingerprint("AB:CD"); err == nil {
+		t.Error("short fingerprint accepted")
+	}
+}
+
+func TestUpgradeRequiredHint(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUpgradeRequired)
+	}))
+	defer srv.Close()
+	c, err := NewClient("ipp://"+strings.TrimPrefix(srv.URL, "http://")+"/ipp/print", "test", srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.GetPrinterAttributes(context.Background(), "printer-state")
+	if err == nil || !strings.Contains(err.Error(), "use ipps://") {
+		t.Errorf("err = %v", err)
 	}
 }

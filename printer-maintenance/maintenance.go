@@ -61,7 +61,7 @@ func (r *Runner) run(ctx context.Context) (*Report, error) {
 
 	before, err := r.Client.GetPrinterAttributes(ctx, statusAttributes...)
 	if err != nil {
-		return fail(fmt.Errorf("printer unreachable: %w", err))
+		return fail(fmt.Errorf("reading the printer's status: %w", err))
 	}
 	rep.fillStatus(before)
 	if !slices.Contains(before.Strings("document-format-supported"), "image/jpeg") {
@@ -107,7 +107,7 @@ func (r *Runner) Status(ctx context.Context) (*Report, error) {
 	rep := &Report{Time: r.Now(), InkLowPercent: r.Config.InkLowPercent, Printer: r.Config.PrinterLabel}
 	attrs, err := r.Client.GetPrinterAttributes(ctx, statusAttributes...)
 	if err != nil {
-		err = fmt.Errorf("printer unreachable: %w", err)
+		err = fmt.Errorf("reading the printer's status: %w", err)
 		rep.Error = err.Error()
 		if rep.Printer == "" {
 			rep.Printer = "Printer"

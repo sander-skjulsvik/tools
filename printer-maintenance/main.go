@@ -26,10 +26,11 @@ import (
 const usage = `usage: printer-maintenance <command>
 
 commands:
-  run      print the maintenance page once, then report
-  daemon   run on SCHEDULE until stopped (for docker compose)
-  status   report the printer's state and ink levels without printing
-  page     write the maintenance page to a JPEG file without printing
+  run          print the maintenance page once, then report
+  daemon       run on SCHEDULE until stopped (for docker compose)
+  status       report the printer's state and ink levels without printing
+  page         write the maintenance page to a JPEG file without printing
+  fingerprint  show an ipps:// printer's certificate fingerprint, for PRINTER_TLS_SHA256
 
 Configuration comes from environment variables; see README.md.`
 
@@ -47,8 +48,11 @@ func main() {
 }
 
 func run(ctx context.Context, command string, args []string) error {
-	if command == "page" {
+	switch command {
+	case "page":
 		return writePage(args)
+	case "fingerprint":
+		return showFingerprint(ctx, os.Getenv("PRINTER_URI"))
 	}
 	cfg, err := loadConfig(os.Getenv)
 	if err != nil {
@@ -60,7 +64,12 @@ func run(ctx context.Context, command string, args []string) error {
 	}
 	log := slog.New(handler)
 
-	client, err := ipp.NewClient(cfg.PrinterURI, "printer-maintenance", &http.Client{Timeout: 2 * time.Minute})
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if cfg.PrinterCert != nil {
+		transport.TLSClientConfig = ipp.PinnedTLSConfig(cfg.PrinterCert)
+	}
+	httpClient := &http.Client{Timeout: 2 * time.Minute, Transport: transport}
+	client, err := ipp.NewClient(cfg.PrinterURI, "printer-maintenance", httpClient)
 	if err != nil {
 		return err
 	}
@@ -151,6 +160,23 @@ func logInkLevels(ctx context.Context, log *slog.Logger, rep *Report) {
 			slog.String("printer", rep.Printer), slog.String("ink", ink.Name),
 			slog.Int("percent", ink.Level), slog.Bool("low", ink.Low))
 	}
+}
+
+// showFingerprint prints the certificate an ipps:// printer offers. Check it
+// against the printer's own pages (Web Config shows its certificate) before
+// pinning it with PRINTER_TLS_SHA256.
+func showFingerprint(ctx context.Context, printerURI string) error {
+	if printerURI == "" {
+		return errors.New("PRINTER_URI is required, e.g. ipps://192.168.1.20/ipp/print")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	fp, subject, err := ipp.FetchFingerprint(ctx, printerURI)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("certificate: %s\nPRINTER_TLS_SHA256=%s\n", subject, fp)
+	return nil
 }
 
 func writePage(args []string) error {

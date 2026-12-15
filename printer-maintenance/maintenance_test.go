@@ -135,6 +135,9 @@ func TestRunPrintsAndReports(t *testing.T) {
 	if s := rep.Subject(); s != "[EPSON ET-8550 Series] LOW INK: Cyan" {
 		t.Errorf("subject = %q", s)
 	}
+	if text := (&Report{Printer: "P", Formats: []string{"image/pwg-raster"}}).Text(); !strings.Contains(text, "Accepts JPEG:     NO") {
+		t.Errorf("status text without JPEG:\n%s", text)
+	}
 	if text := rep.Text(); !strings.Contains(text, "printed (job 42)") || !strings.Contains(text, "Cyan                    20%  <-- LOW") {
 		t.Errorf("text:\n%s", text)
 	}
@@ -188,7 +191,7 @@ func TestRunPrinterUnreachable(t *testing.T) {
 	client, _ := ipp.NewClient("ipp://127.0.0.1:1/ipp/print", "test", &http.Client{Timeout: time.Second})
 	r.Client = client
 	rep, err := r.Run(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "unreachable") {
+	if err == nil || !strings.Contains(err.Error(), "printer's status") {
 		t.Fatalf("err = %v", err)
 	}
 	if rep.Printer != "Printer" && rep.Printer != "" {
@@ -219,8 +222,18 @@ func TestLoadConfig(t *testing.T) {
 		t.Errorf("mail = %+v", c.Mail)
 	}
 
+	pin := "00:07:0E:15:1C:23:2A:31:38:3F:46:4D:54:5B:62:69:70:77:7E:85:8C:93:9A:A1:A8:AF:B6:BD:C4:CB:D2:D9"
+	c, err = loadConfig(env(map[string]string{"PRINTER_URI": "ipps://192.168.1.20/ipp/print", "PRINTER_TLS_SHA256": strings.ToLower(pin)}))
+	if err != nil || len(c.PrinterCert) != 32 {
+		t.Errorf("ipps with pin: %+v, %v", c, err)
+	}
+
 	for name, m := range map[string]map[string]string{
 		"no printer":        {},
+		"ipps without pin":  {"PRINTER_URI": "ipps://p/"},
+		"bad pin":           {"PRINTER_URI": "ipps://p/", "PRINTER_TLS_SHA256": "AB:CD"},
+		"pin on plain ipp":  {"PRINTER_URI": "ipp://p/", "PRINTER_TLS_SHA256": pin},
+		"http scheme":       {"PRINTER_URI": "http://p/ipp/print"},
 		"bad paper":         {"PRINTER_URI": "ipp://p/", "PAPER_SIZE": "A3"},
 		"bad quality":       {"PRINTER_URI": "ipp://p/", "PRINT_QUALITY": "best"},
 		"bad threshold":     {"PRINTER_URI": "ipp://p/", "INK_LOW_PERCENT": "120"},

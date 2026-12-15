@@ -1,12 +1,17 @@
 // Package ipp is a minimal IPP/2.0 client (RFC 8010, RFC 8011): enough to ask
 // a printer for its attributes, send it a document, follow the job and cancel
-// it. It talks to the printer directly over HTTP, so no CUPS is needed.
+// it. It talks to the printer directly over HTTP or HTTPS (ipps://, with the
+// printer's self-signed certificate pinned), so no CUPS is needed.
 package ipp
 
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -321,7 +326,7 @@ func Decode(data []byte) (*Message, error) {
 
 // Client sends IPP requests to one printer.
 type Client struct {
-	PrinterURI string // ipp://host[:port]/path
+	PrinterURI string // ipp://host[:port]/path or ipps://...
 	UserName   string // requesting-user-name
 	HTTP       *http.Client
 
@@ -329,18 +334,19 @@ type Client struct {
 	requestID uint32
 }
 
-// NewClient checks the printer URI and maps it to the HTTP URL it is served
-// at. Only ipp:// is supported; the port defaults to 631.
-func NewClient(printerURI, userName string, httpClient *http.Client) (*Client, error) {
+// HTTPURL maps an ipp:// or ipps:// printer URI to the http:// or https:// URL
+// it is served at. The port defaults to 631 for both, as on most printers.
+func HTTPURL(printerURI string) (string, error) {
 	u, err := url.Parse(printerURI)
 	if err != nil {
-		return nil, fmt.Errorf("printer URI %q: %w", printerURI, err)
+		return "", fmt.Errorf("printer URI %q: %w", printerURI, err)
 	}
-	if u.Scheme != "ipp" {
-		return nil, fmt.Errorf("printer URI %q: only ipp:// is supported", printerURI)
+	scheme := map[string]string{"ipp": "http", "ipps": "https"}[u.Scheme]
+	if scheme == "" {
+		return "", fmt.Errorf("printer URI %q: use ipp:// or ipps://", printerURI)
 	}
 	if u.Hostname() == "" {
-		return nil, fmt.Errorf("printer URI %q has no host", printerURI)
+		return "", fmt.Errorf("printer URI %q has no host", printerURI)
 	}
 	host := u.Host
 	if u.Port() == "" {
@@ -350,12 +356,84 @@ func NewClient(printerURI, userName string, httpClient *http.Client) (*Client, e
 	if path == "" {
 		path = "/ipp/print"
 	}
-	return &Client{
-		PrinterURI: printerURI,
-		UserName:   userName,
-		HTTP:       httpClient,
-		httpURL:    (&url.URL{Scheme: "http", Host: host, Path: path}).String(),
-	}, nil
+	return (&url.URL{Scheme: scheme, Host: host, Path: path}).String(), nil
+}
+
+// NewClient checks the printer URI. For ipps://, httpClient decides which
+// certificates to trust; see PinnedTLSConfig.
+func NewClient(printerURI, userName string, httpClient *http.Client) (*Client, error) {
+	httpURL, err := HTTPURL(printerURI)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{PrinterURI: printerURI, UserName: userName, HTTP: httpClient, httpURL: httpURL}, nil
+}
+
+// Fingerprint is the SHA-256 of a certificate, written as colon-separated
+// upper-case hex, the way openssl and browsers show it.
+func Fingerprint(cert []byte) string {
+	sum := sha256.Sum256(cert)
+	parts := make([]string, len(sum))
+	for i, b := range sum {
+		parts[i] = fmt.Sprintf("%02X", b)
+	}
+	return strings.Join(parts, ":")
+}
+
+// ParseFingerprint accepts a SHA-256 fingerprint with or without colons, in
+// either case.
+func ParseFingerprint(s string) ([]byte, error) {
+	b, err := hex.DecodeString(strings.ReplaceAll(strings.TrimSpace(s), ":", ""))
+	if err != nil || len(b) != sha256.Size {
+		return nil, errors.New("want a SHA-256 fingerprint: 64 hex digits, colons allowed")
+	}
+	return b, nil
+}
+
+// PinnedTLSConfig trusts exactly one certificate: the printer's own, by its
+// SHA-256 fingerprint. Printers serve self-signed certificates no CA can
+// vouch for, so pinning is what stands between this and blind trust. A
+// mismatch names the certificate that was offered, so a printer that made
+// itself a new one (after a reset, say) can be pinned again.
+func PinnedTLSConfig(want []byte) *tls.Config {
+	return &tls.Config{
+		// The chain and name checks are replaced by the pin below.
+		InsecureSkipVerify: true,
+		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			if len(rawCerts) == 0 {
+				return errors.New("printer sent no certificate")
+			}
+			got := sha256.Sum256(rawCerts[0])
+			if !bytes.Equal(got[:], want) {
+				return fmt.Errorf("printer certificate %s doesn't match the pinned fingerprint", Fingerprint(rawCerts[0]))
+			}
+			return nil
+		},
+	}
+}
+
+// FetchFingerprint connects to an ipps:// printer without trusting it and
+// returns its certificate's fingerprint and subject, to be checked and pinned.
+func FetchFingerprint(ctx context.Context, printerURI string) (fingerprint, subject string, err error) {
+	httpURL, err := HTTPURL(printerURI)
+	if err != nil {
+		return "", "", err
+	}
+	u, _ := url.Parse(httpURL)
+	if u.Scheme != "https" {
+		return "", "", errors.New("only ipps:// printers have a certificate")
+	}
+	d := &tls.Dialer{Config: &tls.Config{InsecureSkipVerify: true}} // read only, nothing is sent
+	conn, err := d.DialContext(ctx, "tcp", u.Host)
+	if err != nil {
+		return "", "", err
+	}
+	defer conn.Close()
+	certs := conn.(*tls.Conn).ConnectionState().PeerCertificates
+	if len(certs) == 0 {
+		return "", "", errors.New("printer sent no certificate")
+	}
+	return Fingerprint(certs[0].Raw), certs[0].Subject.String(), nil
 }
 
 // StatusError is returned when the printer answers with an error status.
@@ -398,6 +476,9 @@ func (c *Client) Do(ctx context.Context, req *Message) (Attrs, error) {
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return nil, err
+	}
+	if resp.StatusCode == http.StatusUpgradeRequired {
+		return nil, fmt.Errorf("ipp: %s requires encryption (HTTP 426): use ipps:// instead of ipp://", c.httpURL)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("ipp: HTTP %s from %s", resp.Status, c.httpURL)
